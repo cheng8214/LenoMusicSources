@@ -1,0 +1,68 @@
+// sources_plugin.leno — LenoMusic 的独立音源模块（★ 2026-12-30 改为动态模块 .lenm）
+//
+// 编译：leno -m sources_plugin.leno → sources_plugin.lenm（自包含依赖）
+// 加密：tools/build_sources_plugin.leno → plugins/sources.bin（AES-128-CBC 轻加密）
+// 加载：主程序 modules.load_bytes(解密后的字节) 得到模块句柄，
+//       modules.call(句柄, "search", [...]) 直接调用（进程内，无子进程/端口 ✓）
+//
+// 对外只暴露「基本类型 / Array / Atomic」ABI，不跨 bundle 传 struct ⇒ 与主程序解耦 ✓
+import threads
+import times
+import strings
+import "./songrow.leno" as srow
+import "./source_provider.leno" as sprov
+import "./builtin_provider.leno" as bp
+use sprov.SourceProvider
+
+const string VERSION = "0.3.0"
+const int ABI = 1
+
+// 每次调用现造 Provider：函数值/闭包活在调用线程堆上（支持工作线程调用 ✓）
+func provider(): SourceProvider { return bp.create_builtin_provider() }
+
+export func abi(): int { return ABI }
+
+export func version(): string { return VERSION }
+
+export func sources(): Array[Array[string]] {
+    Array[Array[string]] out = []
+    SourceProvider p = provider()
+    for p.listSources() to s {
+        out.add([s.id, s.name, if s.avail then "1" else "0", s.note])
+    }
+    return out
+}
+
+// 该音源的 UA + 请求头（主程序下载分片时重置头表用）✓
+export func headers(string src): Array[string] {
+    SourceProvider p = provider()
+    return p.headersFor(src)
+}
+
+export func search(string src, string kw, int limit, Atomic cancel): Array[Array[string]] {
+    SourceProvider p = provider()
+    return p.search(src, kw, limit, null, cancel)
+}
+
+export func probe(Array[Array[string]] rows, int budget, Atomic cancel): Array[Array[string]] {
+    SourceProvider p = provider()
+    return p.probe(rows, budget, cancel)
+}
+
+export func directurl(string src, string songid): string {
+    SourceProvider p = provider()
+    return p.directUrl(src, songid)
+}
+
+export func coverurl(string src, string songid): string {
+    SourceProvider p = provider()
+    return p.coverUrl(src, songid)
+}
+
+export func savelyric(string src, string songid, string out, string mode, Array[string] row): int {
+    sprov.set_lyric_mode(mode)
+    SourceProvider p = provider()
+    srow.SongRow job = srow.from_row(row)
+    if job.id == "" { job.id = songid }
+    return p.saveLyric(job, out, src)
+}

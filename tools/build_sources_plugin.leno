@@ -1,0 +1,66 @@
+// tools/build_sources_plugin.leno — 构建 + 轻加密音源模块包（LenoMusicSources 仓）
+//
+// 跑：..\Leno\build\leno.exe tools\build_sources_plugin.leno
+//   ① leno -m sources_plugin.leno → sources_plugin.lenm
+//   ② AES-128-CBC 加密成 plugins/sources.bin（IV = sha256(明文) 前 16 字节）
+//   ③ 写 plugins/sources-manifest.json（sha256 / 版本 / 协议 / 最低客户端版本）
+//   ④ 同步复制一份到 ../LenoMusic/plugins/ 供主程序内嵌打包 ✓
+import strings
+import files
+import dirs
+import jsons
+import "Crypto" as crypto
+
+const string MAGIC = "LMSRC001"
+const Array[int] KEY = [76, 101, 110, 111, 77, 117, 115, 105, 99, 83, 114, 99, 49, 50, 51, 52]
+const string VERSION = "0.3.0"
+const string PROTOCOL = "1"
+const string MIN_CLIENT = "0.2.15.1"
+
+main() {
+    string root = dirs.abspath(dirs.join(_str(dirs.script_dir()), ".."))
+    string vm = dirs.abspath(dirs.join(dirs.join(root, ".."), "Leno", "build", "leno.exe"))
+    string src = dirs.join(root, "sources_plugin.leno")
+    string lenm = dirs.join(root, "sources_plugin.lenm")
+
+    print("[sources] 编译模块包 " + src + "\n")
+    var r = _exec("\"" + vm + "\" -m \"" + src + "\"", 120000)
+    if r is ExecResult => rr {
+        print(rr.output)
+        if rr.code != 0 {
+            print("[sources] 编译失败\n")
+            _exit(1)
+        }
+    }
+    string raw = files.read(lenm)
+    string hash = crypto.sha256(raw)
+    Array[int] iv = strings.to_bytes(hash.byte_slice(0, 15))
+    Array[int] ct = crypto.aes128_cbc_encrypt_bytes(KEY, iv, strings.to_bytes(raw))
+    string blob = MAGIC + strings.from_bytes(iv) + strings.from_bytes(ct)
+    string manifest = jsons.encode({
+        version: VERSION,
+        protocol: PROTOCOL,
+        minClient: MIN_CLIENT,
+        keyVer: 1,
+        file: "sources.bin",
+        sha256: hash,
+        sources: ["kuwo", "netease", "kugou", "qq", "yinyueku"],
+        note: "音源模块包（.lenm，进程内加载；轻加密仅防顺手翻包）"
+    })
+
+    // 本仓产物（用于发布 / 自更新源）
+    string odir = dirs.join(root, "plugins")
+    dirs.mkdir_p(odir)
+    files.write(dirs.join(odir, "sources.bin"), blob)
+    files.write(dirs.join(odir, "sources-manifest.json"), manifest)
+
+    // 同步给同级主程序打包内嵌
+    string main_plugins = dirs.join(dirs.join(root, ".."), "LenoMusic", "plugins")
+    if dirs.is_dir(dirs.join(main_plugins, "..")) {
+        dirs.mkdir_p(main_plugins)
+        files.write(dirs.join(main_plugins, "sources.bin"), blob)
+        files.write(dirs.join(main_plugins, "sources-manifest.json"), manifest)
+    }
+    print("[sources] sources.bin " + _str(blob.byte_len()) + " B（.lenm " + _str(raw.byte_len())
+          + " B），sha256=" + hash + "\n")
+}

@@ -1,0 +1,14 @@
+# leno.toml — LenoMusicSources（LenoMusic 的独立音源模块仓）
+#
+# 与主程序 LenoMusic 通过「加密模块包 .lenm」解耦：
+#   leno -m sources_plugin.leno → sources_plugin.lenm
+#   tools/build_sources_plugin.leno 再 AES 加密并输出到 ../LenoMusic/plugins/sources.bin
+[package]
+name = "LenoMusicSources"
+version = "0.3.0"
+
+[requires]
+LenoWeb      = ">=1.0.0"
+LenoCompress = ">=0.2.0"
+LenoCrypto   = ">=1.1.0"
+LenoResult   = ">=0.1.0"

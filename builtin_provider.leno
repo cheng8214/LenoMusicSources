@@ -1,0 +1,283 @@
+// builtin_provider.leno — 音源的**内置静态实现**（SourceProvider 的出厂兜底）
+//
+// ★ 2026-12-29 从 dl_engine.leno 拧出：主程序以后只认 source_provider.leno 契约，
+//   具体音源协议集中在本文件；插件化（子进程 + 加密 sources.bin）落地后，
+//   本文件保留作"插件不可用时的兜底"，也可在稳定后从主仓移除 ✓
+import strings
+import times
+import threads
+import "WebNet" as net
+import "./songrow.leno" as srow
+import "./source_provider.leno" as sprov
+import "./kuwo_core.leno" as kuwo
+import "./netease_core.leno" as netease
+import "./kugou_core.leno" as kugou
+import "./qq_core.leno" as qq
+import "./yinyueku_core.leno" as yyk
+import "./kuwo_lyric.leno" as lyric
+import "./netease_lyric.leno" as netlyric
+import "./kugou_lyric.leno" as kugoulyric
+import "./qq_lyric.leno" as qqlyric
+import "./yinyueku_lyric.leno" as yyklyric
+
+use net.(Response, HttpClient)
+use kuwo.SongInfo
+use sprov.(SourceInfo, SourceProvider)
+
+// 与 dl_engine.leno 同口径：音源 id → SongRow 编码（只在本 provider 内部用）
+func encode(SongInfo s): Array[string] {
+    Array[string] row = []
+    row.add(s.id)
+    row.add(s.name)
+    row.add(s.artist)
+    row.add(s.album)
+    row.add(_str(s.duration))
+    row.add(s.ext)
+    row.add(s.sizeText)
+    row.add(_str(s.sizeBytes))
+    row.add("kuwo")        // F_SRC：显式写 kuwo（此前留空 ⇒ 搜索表「来源」列对酷我行显示空白 ✓）
+    row.add("")            // F_URL：搜索阶段不取直链（下载时现取）
+    row.add(s.cover)       // F_COVER：搜索响应 web_albumpic_short（500px 档）
+    return row
+}
+
+func apply_headers(HttpClient client, string src) {
+    Array[string] h = headers_for(src)
+    client.setUserAgent(h[0])
+    if h.len() > 1 { client.replaceHeaders(h[1:h.len() - 1]) }
+}
+
+func send_progress(any ch, Atomic cancel, Array[string] msg) {
+    if cancel.load() != 0 { return }
+    if ch is Channel {
+        var c = ch
+        try { c.try_send(msg) } catch e { return }
+    }
+}
+
+func builtin_sources(): Array[SourceInfo] {
+    Array[SourceInfo] out = []
+    out.add(new SourceInfo(id = "kuwo", name = "酷我", avail = true, mode = "local",
+                           note = "官方 mobi.s 取链（DES 加密）+ 第三方兜底"))
+    out.add(new SourceInfo(id = "netease", name = "网易云", avail = true, mode = "local",
+                           note = "weapi（AES×2 + RSA）；未登录只有 320k mp3，付费曲无直链"))
+    out.add(new SourceInfo(id = "kugou", name = "酷狗", avail = true, mode = "local",
+                           note = "移动端搜索 + CDN 取链（免签名）；免费曲能给 flac，付费曲无直链"))
+    out.add(new SourceInfo(id = "qq", name = "QQ音乐", avail = true, mode = "local",
+                           note = "官方 musicu.fcg（需设备指纹 QIMEI36）；免费曲能给 flac，付费曲无直链"))
+    out.add(new SourceInfo(id = "migu", name = "咪咕", avail = false, mode = "local", note = "待移植"))
+    out.add(new SourceInfo(id = "yinyueku", name = "音乐库", avail = true, mode = "local",
+                           note = "聚合站 api.php（免登录免签名）；代价：列表体积要逐首取直链探出来"))
+    return out
+}
+
+func headers_for(string src): Array[string] {
+    Array[string] h = []
+    switch src {
+        case "netease" {
+            h.add(netease.useragent())
+            for netease.headers() to x { h.add(x) }
+        }
+        case "kugou" {
+            h.add(kugou.useragent())
+            for kugou.headers() to x { h.add(x) }
+        }
+        case "qq" {
+            h.add(qq.useragent())
+            for qq.headers() to x { h.add(x) }
+        }
+        case "yinyueku" {
+            h.add(yyk.useragent())
+            for yyk.headers() to x { h.add(x) }
+        }
+        default {
+            h.add(kuwo.useragent())
+            for kuwo.headers() to x { h.add(x) }
+        }
+    }
+    return h
+}
+
+// 阶段 A：一个音源的官方搜索（进度：["search", src, 命中数, 0, ""] / ["serror", src, …]）
+func builtin_search(string src, string keyword, int limit, any ch, Atomic cancel): Array[Array[string]] {
+    if cancel.load() != 0 { return [] }
+    Array[Array[string]] rows = []
+    HttpClient client = net.createClient()
+    defer client.close()
+    if not client.isOk() {
+        send_progress(ch, cancel, ["serror", src, "", "", "网络客户端初始化失败"])
+        return rows
+    }
+    client.setUserAgent(kuwo.useragent())
+    client.setTimeout(20000)
+    client.setSSLVerify(false, false)
+    apply_headers(client, src)
+    client.setCancelCheck(func(): bool { return cancel.load() != 0 })
+    if src == "kuwo" {
+        Array[SongInfo] songs = []
+        try {
+            songs = kuwo.search(client, keyword, limit)
+        } catch e {
+            if cancel.load() != 0 { return rows }
+            send_progress(ch, cancel, ["serror", src, "", "", sprov.err_text(e)])
+        }
+        if cancel.load() != 0 { return rows }
+        for songs to s { rows.add(encode(s)) }
+        send_progress(ch, cancel, ["search", src, _str(songs.len()), "0", ""])
+    } else if src == "netease" {
+        Array[Array[string]] nrows = []
+        try {
+            nrows = netease.searchrows(client, keyword, limit)
+        } catch e {
+            if cancel.load() != 0 { return rows }
+            send_progress(ch, cancel, ["serror", src, "", "", sprov.err_text(e)])
+        }
+        if cancel.load() != 0 { return rows }
+        for nrows to r { rows.add(r) }
+        send_progress(ch, cancel, ["search", src, _str(nrows.len()), "0", ""])
+    } else if src == "kugou" {
+        Array[Array[string]] krows = []
+        try {
+            krows = kugou.searchrows(client, keyword, limit)
+        } catch e {
+            if cancel.load() != 0 { return rows }
+            send_progress(ch, cancel, ["serror", src, "", "", sprov.err_text(e)])
+        }
+        if cancel.load() != 0 { return rows }
+        for krows to r { rows.add(r) }
+        send_progress(ch, cancel, ["search", src, _str(krows.len()), "0", ""])
+    } else if src == "qq" {
+        Array[Array[string]] qrows = []
+        try {
+            qrows = qq.searchrows_cancel(client, keyword, limit, cancel)
+        } catch e {
+            if cancel.load() != 0 { return rows }
+            send_progress(ch, cancel, ["serror", src, "", "", sprov.err_text(e)])
+        }
+        if cancel.load() != 0 { return rows }
+        for qrows to r { rows.add(r) }
+        send_progress(ch, cancel, ["search", src, _str(qrows.len()), "0", ""])
+    } else if src == "yinyueku" {
+        client.setTimeout(35000)
+        Array[Array[string]] yrows = []
+        try {
+            yrows = yyk.searchrows(client, keyword, limit)
+        } catch e {
+            if cancel.load() != 0 { return rows }
+            send_progress(ch, cancel, ["serror", src, "", "", sprov.err_text(e)])
+        }
+        if cancel.load() != 0 { return rows }
+        for yrows to r { rows.add(r) }
+        send_progress(ch, cancel, ["search", src, _str(yrows.len()), "0", ""])
+    }
+    return rows
+}
+
+// 阶段 B：逐首补第三方直链（带总预算 + 取消）
+func builtin_probe(Array[Array[string]] rows, int budget, Atomic cancel): Array[Array[string]] {
+    if rows.len() == 0 { return rows }
+    HttpClient client = net.createClient()
+    if not client.isOk() { return rows }
+    defer client.close()
+    client.setTimeout(6000)
+    client.setSSLVerify(false, false)
+    client.setCancelCheck(func(): bool { return cancel.load() != 0 })
+    int t0 = _int(times.ms())
+    string cur = ""
+    int i = 0
+    while i < rows.len() {
+        if cancel.load() != 0 { break }
+        if budget > 0 and _int(times.ms()) - t0 > budget { break }
+        Array[string] row = rows[i]
+        string src = srow.rowsrc(row)
+        if srow.rowhas_size(row) and src != "netease" { i = i + 1; continue }
+        if src != cur {
+            if src == "netease" or src == "qq" or src == "kugou" or src == "yinyueku" {
+                apply_headers(client, src)
+                cur = src
+            } else {
+                cur = ""
+            }
+        }
+        try {
+            if src == "netease" {
+                netease.proberow(client, row)
+            } else if src == "qq" {
+                qq.proberow_cancel(client, row, cancel)
+            } else if src == "kugou" {
+                kugou.proberow(client, row)
+            } else if src == "yinyueku" {
+                client.setTimeout(25000)
+                yyk.proberow(client, row)
+                client.setTimeout(6000)
+            }
+        } catch e {
+            if cancel.load() != 0 { break }
+            throw e
+        }
+        i = i + 1
+    }
+    return rows
+}
+
+func builtin_direct_url(string src, string songid): string {
+    HttpClient client = net.createClient()
+    defer client.close()
+    if not client.isOk() { return "" }
+    apply_headers(client, src)
+    switch src {
+        case "netease" { return netease.getdirecturl(client, songid) }
+        case "kugou" { return kugou.getdirecturl(client, songid) }
+        case "qq" { return qq.getdirecturl(client, songid) }
+        case "yinyueku" { return yyk.getdirecturl(client, songid) }
+        default { return kuwo.getdirecturl(client, songid) }
+    }
+}
+
+func builtin_cover_url(string src, string songid): string {
+    HttpClient client = net.createClient()
+    defer client.close()
+    if not client.isOk() { return "" }
+    apply_headers(client, src)
+    if src == "yinyueku" { return yyk.coverurl(client, songid) }
+    if src == "kuwo" { return kuwo.coverurl(client, songid) }
+    if src == "netease" { return netease.coverurl(client, songid) }
+    if src == "kugou" { return kugou.coverurl(client, songid) }
+    return ""
+}
+
+func builtin_save_lyric(srow.SongRow job, string lrcout, string src): int {
+    int n = 0
+    string mode = sprov.lyric_mode()
+    try {
+        if src == "kugou" {
+            n = kugoulyric.savelyric_by(srow.to_row(job), lrcout)
+        } else if src == "netease" {
+            n = netlyric.savelyric_mode(job.id, lrcout, mode)
+        } else if src == "qq" {
+            n = qqlyric.savelyric(job.id, lrcout)
+        } else if src == "yinyueku" {
+            n = yyklyric.savelyric(job.id, lrcout)
+        } else {
+            n = lyric.savelyric_mode(job.id, lrcout, mode)
+        }
+    } catch e {
+        n = 0
+    }
+    return n
+}
+
+// 工厂：内置 Provider（所有入口都挂在契约上 ✓）
+export func create_builtin_provider(): SourceProvider {
+    return new SourceProvider(
+        id = "builtin",
+        protocolVer = "1",
+        listSources = builtin_sources,
+        headersFor = headers_for,
+        search = builtin_search,
+        probe = builtin_probe,
+        directUrl = builtin_direct_url,
+        coverUrl = builtin_cover_url,
+        saveLyric = builtin_save_lyric,
+        cancelAll = func() {})
+}

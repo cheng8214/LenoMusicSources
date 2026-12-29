@@ -1,0 +1,7 @@
+# Leno 编译缓存
+.lenocache/
+.lenocache_lsp/
+
+# 中间产物（plugins/sources.bin 与 manifest 是发布产物，入库）
+sources_plugin.lenm
+*.lenb
