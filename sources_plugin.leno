@@ -14,8 +14,8 @@ import "./source_provider.leno" as sprov
 import "./builtin_provider.leno" as bp
 use sprov.SourceProvider
 
-const string VERSION = "0.3.0"
-const int ABI = 1
+const string VERSION = "0.3.1"
+const int ABI = 2
 
 // 每次调用现造 Provider：函数值/闭包活在调用线程堆上（支持工作线程调用 ✓）
 func provider(): SourceProvider { return bp.create_builtin_provider() }
@@ -39,9 +39,10 @@ export func headers(string src): Array[string] {
     return p.headersFor(src)
 }
 
-export func search(string src, string kw, int limit, Atomic cancel): Array[Array[string]] {
+// ch 透传给内置 Provider：进度/错误消息（serror）直接进主程序通道（ABI=2 起带此参数 ✓）
+export func search(string src, string kw, int limit, Atomic cancel, any ch): Array[Array[string]] {
     SourceProvider p = provider()
-    return p.search(src, kw, limit, null, cancel)
+    return p.search(src, kw, limit, ch, cancel)
 }
 
 export func probe(Array[Array[string]] rows, int budget, Atomic cancel): Array[Array[string]] {
