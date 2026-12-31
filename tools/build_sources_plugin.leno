@@ -17,6 +17,24 @@ const string VERSION = "0.3.2"
 const string PROTOCOL = "1"
 const string MIN_CLIENT = "0.2.15.1"
 
+// 版本号比较（a>b → 1 / a<b → -1 / 相等 → 0；版本列表倒序展示用）
+func vercmp(string a, string b): int {
+    Array[string] pa = strings.split(a, ".")
+    Array[string] pb = strings.split(b, ".")
+    int n = if pa.len() > pb.len() then pa.len() else pb.len()
+    int i = 0
+    while i < n {
+        int x = 0
+        int y = 0
+        if i < pa.len() { x = _int_or(_str(pa[i]), 0) }
+        if i < pb.len() { y = _int_or(_str(pb[i]), 0) }
+        if x > y { return 1 }
+        if x < y { return -1 }
+        i = i + 1
+    }
+    return 0
+}
+
 main() {
     string root = dirs.abspath(dirs.join(_str(dirs.script_dir()), ".."))
     string vm = dirs.abspath(dirs.join(dirs.join(root, ".."), "Leno", "build", "leno.exe"))
@@ -38,23 +56,36 @@ main() {
     Array[int] iv = strings.to_bytes(rawHash.byte_slice(0, 15))
     Array[int] ct = crypto.aes128_cbc_encrypt_bytes(KEY, iv, strings.to_bytes(raw))
     string blob = MAGIC + strings.from_bytes(iv) + strings.from_bytes(ct)
+    // 本仓产物（用于发布 / 自更新源）
+    string odir = dirs.join(root, "plugins")
+    dirs.mkdir_p(odir)
+    // ★ 2026-12-31：保存每个版本的包到 plugins/versions/<版本>/sources.bin，
+    //   manifest 的 versions 列出可用版本（客户端设置里可选指定版本）
+    string vroot = dirs.join(odir, "versions")
+    string vdir = dirs.join(vroot, VERSION)
+    dirs.mkdir_p(vdir)
+    files.write(dirs.join(vdir, "sources.bin"), blob)
+    Array[string] versions = []
+    Array[string] vnames = dirs.listdir(vroot)
+    for vnames to nm {
+        string dn = _str(nm)
+        if dn != "" and dirs.is_dir(dirs.join(vroot, dn)) { versions.add(dn) }
+    }
+    versions.sort(func(string a, string b): int { return vercmp(b, a) })
     string manifest = jsons.encode({
         version: VERSION,
         protocol: PROTOCOL,
         minClient: MIN_CLIENT,
         keyVer: 1,
         file: "sources.bin",
+        versions: versions,
         sources: ["kuwo", "netease", "kugou", "qq", "yinyueku"],
         note: "音源模块包（.lenm，进程内加载；作用就是可更新音源，不用音源失效就下载整个lenomusic包）"
     })
-
-    // 本仓产物（用于发布 / 自更新源）
-    string odir = dirs.join(root, "plugins")
-    dirs.mkdir_p(odir)
     files.write(dirs.join(odir, "sources.bin"), blob)
     files.write(dirs.join(odir, "sources-manifest.json"), manifest)
 
-    // 同步给同级主程序打包内嵌
+    // 同步给同级主程序打包内嵌（只同步最新版；历史版本留在 versions/ 供远程选择）
     string main_plugins = dirs.join(dirs.join(root, ".."), "LenoMusic", "plugins")
     if dirs.is_dir(dirs.join(main_plugins, "..")) {
         dirs.mkdir_p(main_plugins)
@@ -62,5 +93,5 @@ main() {
         files.write(dirs.join(main_plugins, "sources-manifest.json"), manifest)
     }
     print("[sources] sources.bin " + _str(blob.byte_len()) + " B（.lenm " + _str(raw.byte_len())
-          + " B），version=" + VERSION + "\n")
+          + " B），version=" + VERSION + "，versions=" + _str(versions.len()) + "\n")
 }
