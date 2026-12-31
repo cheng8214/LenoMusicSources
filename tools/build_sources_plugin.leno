@@ -3,7 +3,7 @@
 // 跑：..\Leno\build\leno.exe tools\build_sources_plugin.leno
 //   ① leno -m sources_plugin.leno → sources_plugin.lenm
 //   ② AES-128-CBC 加密成 plugins/sources.bin（IV = sha256(明文 .lenm) 前 16 字节）
-//   ③ 写 plugins/sources-manifest.json（sha256 = 加密 sources.bin 的哈希 / 版本 / 协议 / 最低客户端版本）
+//   ③ 写 plugins/sources-manifest.json（版本 / 协议 / 最低客户端版本；不做 sha256 校验）
 //   ④ 同步复制一份到 ../LenoMusic/plugins/ 供主程序内嵌打包 ✓
 import strings
 import files
@@ -33,20 +33,17 @@ main() {
         }
     }
     string raw = files.read(lenm)
-    // IV 用明文 .lenm 的 sha256 前 16 字节；manifest 的 sha256 必须是**发布出去的加密 sources.bin**
-    // 的哈希：主程序 check_sources_update 用它对下载体和本地文件做完整性校验（拿明文哈希会比不过 ✗）
+    // IV 用明文 .lenm 的 sha256 前 16 字节；manifest 不再带/校验 sha256（客户端只比 version）
     string rawHash = crypto.sha256(raw)
     Array[int] iv = strings.to_bytes(rawHash.byte_slice(0, 15))
     Array[int] ct = crypto.aes128_cbc_encrypt_bytes(KEY, iv, strings.to_bytes(raw))
     string blob = MAGIC + strings.from_bytes(iv) + strings.from_bytes(ct)
-    string hash = crypto.sha256(blob)
     string manifest = jsons.encode({
         version: VERSION,
         protocol: PROTOCOL,
         minClient: MIN_CLIENT,
         keyVer: 1,
         file: "sources.bin",
-        sha256: hash,
         sources: ["kuwo", "netease", "kugou", "qq", "yinyueku"],
         note: "音源模块包（.lenm，进程内加载；作用就是可更新音源，不用音源失效就下载整个lenomusic包）"
     })
@@ -65,5 +62,5 @@ main() {
         files.write(dirs.join(main_plugins, "sources-manifest.json"), manifest)
     }
     print("[sources] sources.bin " + _str(blob.byte_len()) + " B（.lenm " + _str(raw.byte_len())
-          + " B），sha256=" + hash + "\n")
+          + " B），version=" + VERSION + "\n")
 }
