@@ -65,7 +65,6 @@ func builtin_sources(): Array[SourceInfo] {
                            note = "移动端搜索 + CDN 取链（免签名）；免费曲能给 flac，付费曲无直链"))
     out.add(new SourceInfo(id = "qq", name = "QQ音乐", avail = true, mode = "local",
                            note = "官方 musicu.fcg（需设备指纹 QIMEI36）；免费曲能给 flac，付费曲无直链"))
-    out.add(new SourceInfo(id = "migu", name = "咪咕", avail = false, mode = "local", note = "待移植"))
     out.add(new SourceInfo(id = "yinyueku", name = "音乐库", avail = true, mode = "local",
                            note = "聚合站 api.php（免登录免签名）；代价：列表体积要逐首取直链探出来"))
     return out

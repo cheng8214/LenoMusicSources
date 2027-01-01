@@ -13,7 +13,7 @@ import "Crypto" as crypto
 
 const string MAGIC = "LMSRC001"
 const Array[int] KEY = [76, 101, 110, 111, 77, 117, 115, 105, 99, 83, 114, 99, 49, 50, 51, 52]
-const string VERSION = "0.3.2"
+const string VERSION = "0.3.3"
 const string PROTOCOL = "1"
 const string MIN_CLIENT = "0.2.15.1"
 
