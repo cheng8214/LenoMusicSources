@@ -14,7 +14,7 @@ import "./source_provider.leno" as sprov
 import "./builtin_provider.leno" as bp
 use sprov.SourceProvider
 
-const string VERSION = "0.3.3"
+const string VERSION = "0.3.4"
 const int ABI = 2
 
 // 每次调用现造 Provider：函数值/闭包活在调用线程堆上（支持工作线程调用 ✓）
