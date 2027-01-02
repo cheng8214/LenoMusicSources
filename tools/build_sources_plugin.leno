@@ -15,7 +15,7 @@ const string MAGIC = "LMSRC001"
 const Array[int] KEY = [76, 101, 110, 111, 77, 117, 115, 105, 99, 83, 114, 99, 49, 50, 51, 52]
 const string VERSION = "0.3.3"
 const string PROTOCOL = "1"
-const string MIN_CLIENT = "0.2.15.1"
+const string MIN_CLIENT = "0.2.16"
 
 // 版本号比较（a>b → 1 / a<b → -1 / 相等 → 0；版本列表倒序展示用）
 func vercmp(string a, string b): int {
