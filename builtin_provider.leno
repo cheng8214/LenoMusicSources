@@ -14,11 +14,15 @@ import "./netease_core.leno" as netease
 import "./kugou_core.leno" as kugou
 import "./qq_core.leno" as qq
 import "./yinyueku_core.leno" as yyk
+import "./migu_core.leno" as migu
+import "./qishui_core.leno" as qishui
 import "./kuwo_lyric.leno" as lyric
 import "./netease_lyric.leno" as netlyric
 import "./kugou_lyric.leno" as kugoulyric
 import "./qq_lyric.leno" as qqlyric
 import "./yinyueku_lyric.leno" as yyklyric
+import "./migu_lyric.leno" as migulyric
+import "./qishui_lyric.leno" as qishlyric
 
 use net.(Response, HttpClient)
 use kuwo.SongInfo
@@ -67,6 +71,10 @@ func builtin_sources(): Array[SourceInfo] {
                            note = "官方 musicu.fcg（需设备指纹 QIMEI36）；免费曲能给 flac，付费曲无直链"))
     out.add(new SourceInfo(id = "yinyueku", name = "音乐库", avail = true, mode = "local",
                            note = "聚合站 api.php（免登录免签名）；代价：列表体积要逐首取直链探出来"))
+    out.add(new SourceInfo(id = "migu", name = "咪咕", avail = true, mode = "local",
+                           note = "官方接口（免登录免签名）；未登录只有 128k mp3，付费曲无直链"))
+    out.add(new SourceInfo(id = "qishui", name = "汽水", avail = true, mode = "local",
+                           note = "抖音车载 API 搜索 + 明文中转取链（mp3 256k / m4a 128k）"))
     return out
 }
 
@@ -88,6 +96,14 @@ func headers_for(string src): Array[string] {
         case "yinyueku" {
             h.add(yyk.useragent())
             for yyk.headers() to x { h.add(x) }
+        }
+        case "migu" {
+            h.add(migu.useragent())
+            for migu.headers() to x { h.add(x) }
+        }
+        case "qishui" {
+            h.add(qishui.useragent())
+            for qishui.headers() to x { h.add(x) }
         }
         default {
             h.add(kuwo.useragent())
@@ -168,6 +184,28 @@ func builtin_search(string src, string keyword, int limit, any ch, Atomic cancel
         if cancel.load() != 0 { return rows }
         for yrows to r { rows.add(r) }
         send_progress(ch, cancel, ["search", src, _str(yrows.len()), "0", ""])
+    } else if src == "migu" {
+        Array[Array[string]] mrows = []
+        try {
+            mrows = migu.searchrows(client, keyword, limit)
+        } catch e {
+            if cancel.load() != 0 { return rows }
+            send_progress(ch, cancel, ["serror", src, "", "", sprov.err_text(e)])
+        }
+        if cancel.load() != 0 { return rows }
+        for mrows to r { rows.add(r) }
+        send_progress(ch, cancel, ["search", src, _str(mrows.len()), "0", ""])
+    } else if src == "qishui" {
+        Array[Array[string]] qsr = []
+        try {
+            qsr = qishui.searchrows(client, keyword, limit)
+        } catch e {
+            if cancel.load() != 0 { return rows }
+            send_progress(ch, cancel, ["serror", src, "", "", sprov.err_text(e)])
+        }
+        if cancel.load() != 0 { return rows }
+        for qsr to r { rows.add(r) }
+        send_progress(ch, cancel, ["search", src, _str(qsr.len()), "0", ""])
     }
     return rows
 }
@@ -191,7 +229,8 @@ func builtin_probe(Array[Array[string]] rows, int budget, Atomic cancel): Array[
         string src = srow.rowsrc(row)
         if srow.rowhas_size(row) and src != "netease" { i = i + 1; continue }
         if src != cur {
-            if src == "netease" or src == "qq" or src == "kugou" or src == "yinyueku" {
+            if src == "netease" or src == "qq" or src == "kugou" or src == "yinyueku"
+                    or src == "migu" or src == "qishui" {
                 apply_headers(client, src)
                 cur = src
             } else {
@@ -209,6 +248,10 @@ func builtin_probe(Array[Array[string]] rows, int budget, Atomic cancel): Array[
                 client.setTimeout(25000)
                 yyk.proberow(client, row)
                 client.setTimeout(6000)
+            } else if src == "migu" {
+                migu.proberow(client, row)
+            } else if src == "qishui" {
+                qishui.proberow(client, row)
             }
         } catch e {
             if cancel.load() != 0 { break }
@@ -229,6 +272,8 @@ func builtin_direct_url(string src, string songid): string {
         case "kugou" { return kugou.getdirecturl(client, songid) }
         case "qq" { return qq.getdirecturl(client, songid) }
         case "yinyueku" { return yyk.getdirecturl(client, songid) }
+        case "migu" { return migu.getdirecturl(client, songid) }
+        case "qishui" { return qishui.getdirecturl(client, songid) }
         default { return kuwo.getdirecturl(client, songid) }
     }
 }
@@ -257,6 +302,10 @@ func builtin_save_lyric(srow.SongRow job, string lrcout, string src): int {
             n = qqlyric.savelyric(job.id, lrcout)
         } else if src == "yinyueku" {
             n = yyklyric.savelyric(job.id, lrcout)
+        } else if src == "migu" {
+            n = migulyric.savelyric(job.id, lrcout)
+        } else if src == "qishui" {
+            n = qishlyric.savelyric(job.id, lrcout)
         } else {
             n = lyric.savelyric_mode(job.id, lrcout, mode)
         }

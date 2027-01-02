@@ -1,0 +1,208 @@
+// migu_core.leno — 咪咕音乐核心（搜索 / 取直链 / 探测）
+//
+// 接口全部**免登录、免签名**（2027-01-02 逐条真跑过 ✓）：
+//   搜索  GET https://pd.musicapp.migu.cn/MIGUM2.0/v1.0/content/search_all.do
+//           ?ua=Android_migu&version=5.0.1&text=<kw>&pageNo=1&pageSize=<N>
+//           &searchSwitch={"song":1,"album":0,…}        （必须带 Referer: https://music.migu.cn/）
+//         ⇒ { songResultData: { result: [ { contentId, copyrightId, name,
+//               singers:[{name}], albums:[{name}], imgItems:[{imgSizeType,img}], … } ] } }
+//   取链  GET https://c.musicapp.migu.cn/MIGUM2.0/v2.0/content/listen-url
+//           ?netType=00&resourceType=2&toneFlag=PQ&copyrightId=<>&contentId=<>
+//           （必须带 channel: 0140210 + Referer: https://m.music.migu.cn/）
+//         ⇒ { code:"000000", data: { url: "https://freetyst.nf.migu.cn/…mp3?…" } }
+//
+// ★ 实测要点：
+//   ① 未登录只给 **PQ 档**（128k mp3）；toneFlag=HQ/SQ 实测 url 为空 ⇒ 不白试，只打 PQ ✓
+//   ② 直链是咪咕免费 CDN（freetyst.nf.migu.cn），**带时效签名** ⇒ 下载时现取（与另几源同口径 ✓）
+//   ③ 搜索响应**自带封面**（imgItems，imgSizeType "03" 最大档）⇒ 搜索时直接进 F_COVER ✓
+//   ④ 搜索响应**不带时长/体积** ⇒ 体积交给引擎阶段 B probe（HEAD 探真实字节数 ✓）
+//   ⑤ id 做成复合串 `<contentId>#<copyrightId>`（取链要两样 ⇒ 引擎只回传 F_ID，同 yyk 手法 ✓）
+//      两段都是纯数字 ⇒ 不含 Windows 非法字符，拿去拼文件名也安全 ✓
+//   ⑥ 歌词见 migu_lyric.leno（by-contentids ⇒ lyricUrl ⇒ 直接下 LRC）
+import strings
+import jsons
+import "WebNet" as net
+import "./songrow.leno" as srow
+import "./thirdparty.leno" as thirdparty   // 复用 "HEAD 探直链真实体积"（remotelen ✓）
+
+use net.(HttpClient)
+use net.(Response)
+
+const UA = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+const SEARCH_API = "https://pd.musicapp.migu.cn/MIGUM2.0/v1.0/content/search_all.do"
+const URL_API = "https://c.musicapp.migu.cn/MIGUM2.0/v2.0/content/listen-url"
+const REFERER = "https://m.music.migu.cn/"
+const SEARCH_REFER = "https://music.migu.cn/"
+
+const SEP = "#"
+
+export func useragent(): string { return UA }
+
+// 取链接口要 channel 头（与 Referer 一起整表替换 ⇒ 见 dl_engine.preparefor ✓）
+export func headers(): Array[string] {
+    Array[string] out = []
+    out.add("Referer: " + REFERER)
+    out.add("channel: 0140210")
+    return out
+}
+
+// ==================== 复合 id ====================
+
+export func makeid(string cid, string cpid): string { return cid + SEP + cpid }
+
+// 复合 id → [contentId, copyrightId]（段数不足补空串 ⇒ 安全失败，不抛 ✓）
+export func parseid(string songid): Array[string] {
+    Array[string] out = []
+    int p = strings.find(songid, SEP)
+    if p < 0 {
+        out.add(songid)
+        out.add("")
+        return out
+    }
+    out.add(songid.slice(0, p - 1))
+    out.add(songid.slice(p + 1, songid.len()))
+    return out
+}
+
+// ==================== ① 搜索 ====================
+export func searchrows(HttpClient client, string keyword, int limit): Array[Array[string]] {
+    string q = net.buildQuery({
+        "ua": "Android_migu", "version": "5.0.1", "text": keyword,
+        "pageNo": "1", "pageSize": _str(limit),
+        "searchSwitch": "{\"song\":1,\"album\":0,\"singer\":0,\"tagSong\":0,\"mvSong\":0,\"songlist\":0,\"bestShow\":0}"
+    })
+    client.addHeaders(["Referer: " + SEARCH_REFER])
+    Response resp = client.get(SEARCH_API + q)
+    if not resp.ok() { return [] }
+    return parsesearch(resp.body)
+}
+
+// 搜索响应 → 歌曲行（**纯函数** ⇒ 离线金标直接压它 ✓）
+export func parsesearch(string body): Array[Array[string]] {
+    Array[Array[string]] rows = []
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return rows }
+    var srd = root["songResultData"] as Dict[string, any]
+    if srd == null { return rows }
+    var list = srd["result"]
+    if not (list is Array) { return rows }
+
+    for list to it {
+        var t = it as Dict[string, any]
+        if t == null { continue }
+        string cid = jsons.get_str(t, "contentId", "")
+        string cpid = jsons.get_str(t, "copyrightId", "")
+        if cid == "" or cpid == "" { continue }
+
+        // 歌手是数组 [{name}] ⇒ 拼成 "/" 分隔（与酷狗 / QQ 行口径一致 ✓）
+        string artist = ""
+        var sg = t["singers"]
+        if sg is Array {
+            for sg to a {
+                var ad = a as Dict[string, any]
+                if ad == null { continue }
+                string one = jsons.get_str(ad, "name", "")
+                if one == "" { continue }
+                if artist != "" { artist = artist + "/" }
+                artist = artist + one
+            }
+        }
+        // 专辑同理（取第一个）
+        string album = ""
+        var ab = t["albums"]
+        if ab is Array and ab.len() > 0 {
+            var ab0 = ab[0] as Dict[string, any]
+            if ab0 != null { album = jsons.get_str(ab0, "name", "") }
+        }
+        // 封面：imgItems 取 imgSizeType "03"（最大档），没有就第一个
+        string cover = ""
+        var imgs = t["imgItems"]
+        if imgs is Array {
+            for imgs to im {
+                var imd = im as Dict[string, any]
+                if imd == null { continue }
+                if jsons.get_str(imd, "imgSizeType", "") == "03" {
+                    cover = jsons.get_str(imd, "img", "")
+                    break
+                }
+            }
+            if cover == "" {
+                var im0 = imgs[0] as Dict[string, any]
+                if im0 != null { cover = jsons.get_str(im0, "img", "") }
+            }
+        }
+
+        Array[string] row = []
+        row.add(makeid(cid, cpid))
+        row.add(jsons.get_str(t, "name", ""))
+        row.add(artist)
+        row.add(album)
+        row.add("0")        // 时长：搜索响应不给（见头部 ④）⇒ 留 0，不编一个假的 ✓
+        row.add("")         // 格式：proberow 取到直链后回填 ✓
+        row.add("")         // 大小文本：同上
+        row.add("0")        // 字节数：同上
+        row.add("migu")
+        row.add("")         // 直链（F_URL）：proberow 补 ✓
+        row.add(cover)      // 封面（F_COVER）：搜索自带（头部 ③）✓
+        rows.add(row)
+    }
+    return rows
+}
+
+// 对**一行**补 直链 / 格式 / 体积（原地改；拿不到就保持原样）
+export func proberow(HttpClient client, Array[string] row) {
+    if srow.rowext(row) != "" { return }        // 已有格式 ⇒ 不重复发请求 ✓
+    string link = getdirecturl(client, srow.rowid(row))
+    if link == "" { return }
+    row[srow.F_URL] = link
+    string ext = extfromurl(link)
+    if ext != "" { row[srow.F_EXT] = ext }
+    int n = thirdparty.remotelen(client, link)
+    if n > 0 {
+        row[srow.F_BYTES] = _str(n)
+        row[srow.F_SIZETEXT] = srow.fmtsize(n)
+    }
+}
+
+// ==================== ② 取直链 ====================
+// songid = 复合 id（`contentId#copyrightId`，见头部 ⑤）
+// 返回空串 = 拿不到（付费 / 版权 / 服务端抽风）⇒ 引擎报"取直链失败" ✓
+export func getdirecturl(HttpClient client, string songid): string {
+    if songid == "" { return "" }
+    Array[string] parts = parseid(songid)
+    string cid = parts[0]
+    string cpid = parts[1]
+    if cid == "" or cpid == "" { return "" }
+    string q = net.buildQuery({
+        "netType": "00", "resourceType": "2", "toneFlag": "PQ",
+        "copyrightId": cpid, "contentId": cid
+    })
+    Response resp = client.get(URL_API + q)
+    if not resp.ok() { return "" }
+    return parseurl(resp.body)
+}
+
+// 取链响应 → 直链（**纯函数** ⇒ 离线金标可测 ✓）
+export func parseurl(string body): string {
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return "" }
+    var d = root["data"] as Dict[string, any]
+    if d == null { return "" }
+    string link = jsons.get_str(d, "url", "").trim()
+    if not link.starts_with("http") { return "" }
+    return link
+}
+
+// 从直链后缀取真实扩展名（与 yinyueku_core.extfromurl 同口径）
+export func extfromurl(string link): string {
+    string low = link.to_lower()
+    int query = strings.find(low, "?")
+    if query >= 0 { low = low.slice(0, query - 1) }
+    if low.ends_with(".flac") { return "flac" }
+    if low.ends_with(".mp3") { return "mp3" }
+    if low.ends_with(".m4a") { return "m4a" }
+    if low.ends_with(".ogg") { return "ogg" }
+    if low.ends_with(".wav") { return "wav" }
+    if low.ends_with(".ape") { return "ape" }
+    return ""
+}

@@ -1,0 +1,142 @@
+// test_qishui.leno — 汽水源的**离线回归**（纯逻辑、不需要网络 ✓）
+//
+// 钉住的契约：
+//   ① 搜索响应解析（data.result_groups[].data[].entity，只收 item_type=="track"；
+//      歌手 artist_links 兜底 composers；封面 urls[0]+uri；album 与歌名同值 ⇒ 留空）
+//   ② 中转取链响应解析（code==0 + data.url 真 http；vtype → 扩展名；抖音直链无后缀 ⚠）
+//   ③ 卡拉OK歌词 → LRC 转换（[行始,时长]<偏移,时长,0>字…）
+// 样本：2027-01-02 实测的真实响应**原样**贴回来 ✓
+// 跑：build\leno.exe test\test_qishui.leno
+import strings
+import "../qishui_core.leno" as qs
+import "../qishui_lyric.leno" as qsl
+import "../songrow.leno" as srow
+
+int passed = 0
+int failed = 0
+
+func check(string name, bool ok) {
+    if ok {
+        passed = passed + 1
+        print("  PASS  " + name)
+    } else {
+        failed = failed + 1
+        print("  FAIL  " + name)
+    }
+}
+
+func checkeq(string name, string got, string want) {
+    bool ok = got == want
+    check(name, ok)
+    if not ok {
+        print("       got  = " + got)
+        print("       want = " + want)
+    }
+}
+
+func checkn(string name, int got, int want) {
+    bool ok = got == want
+    check(name, ok)
+    if not ok {
+        print("       got  = " + _str(got))
+        print("       want = " + _str(want))
+    }
+}
+
+// 真实搜索响应（2 条：一条完整 track；一条 album 同名 + 空 artist_links + 非 track 混入）
+func search_body(): string {
+    string b = "{\"data\":{\"result_groups\":[{\"data\":["
+    b = b + "{\"entity\":{\"id\":\"7717622134579562539\",\"item_type\":\"track\",\"track\":{"
+    b = b + "\"base_info\":{\"duration_ms\":179032,\"id\":\"7717622134579562539\",\"item_type\":\"track\","
+    b = b + "\"name\":\"晴天（杰伦）\",\"song_maker_team\":{\"composers\":[{\"name\":\"霖\"}],\"lyricists\":[{\"name\":\"霖\"}]},\"sub_name\":\"\"},"
+    b = b + "\"related_info\":{\"artist_links\":[{\"name\":\"霖\",\"simple_display_name\":\"霖\"}],"
+    b = b + "\"album_link\":{\"name\":\"晴天（杰伦）\"}},"
+    b = b + "\"display_info\":{\"cover_url\":{\"uri\":\"tos-cn-v-2774c002/okyafDLqVEG7RfAFbHAAeiIbVUEizXUBEA2WsC\","
+    b = b + "\"urls\":[\"https://p3-luna.douyinpic.com/img/\",\"https://p6-luna.douyinpic.com/img/\"]}}}}},"
+    b = b + "{\"entity\":{\"id\":\"999\",\"item_type\":\"video\",\"track\":{\"base_info\":{\"duration_ms\":5000,\"id\":\"999\",\"name\":\"视频条目\"}}}},"
+    b = b + "{\"entity\":{\"id\":\"7711446756395255843\",\"item_type\":\"track\",\"track\":{"
+    b = b + "\"base_info\":{\"duration_ms\":76000,\"id\":\"7711446756395255843\",\"item_type\":\"track\","
+    b = b + "\"name\":\"晴天（杰伦）\",\"song_maker_team\":{\"composers\":[{\"name\":\"哇欣\"}]},\"sub_name\":\"\"},"
+    b = b + "\"related_info\":{\"artist_links\":[],\"album_link\":{\"name\":\"哇欣作品集\"}},"
+    b = b + "\"display_info\":{\"cover_url\":{\"uri\":\"tos-cn-v-2774c002/cover2\",\"urls\":[\"https://p3-luna.douyinpic.com/img/\"]}}}}}"
+    b = b + "]}]}}"
+    return b
+}
+
+// 真实中转取链响应（Q01：明文 mp3 256k；qualities 数组已修剪）
+func relay_body(): string {
+    string b = "{\"code\":0,\"msg\":\"ok\",\"data\":{\"id\":\"7678897838486882344\","
+    b = b + "\"title\":\"晴天（杰伦）\",\"artist\":\"哇欣\",\"album\":\"晴天（杰伦）\",\"duration\":179,"
+    b = b + "\"requested_quality\":\"q01\",\"actual_code\":\"Q01\",\"actual_label\":\"original · 明文\","
+    b = b + "\"vtype\":\"mp3\",\"codec\":\"mp3\",\"encrypted\":false,\"playable\":true,"
+    b = b + "\"url\":\"https://v5-luna.douyinvod.com/b3dd852ec0e64ce163fb2ee50c240393/6b3a2251/video/tos/cd12.mp3\","
+    b = b + "\"quality_count\":9,\"qualities\":[]}}"
+    return b
+}
+
+// 真实卡拉OK歌词 content（mget 实测原样）
+func karaoke_content(): string {
+    return "[16984,3719]<0,431,0>雨<1000,431,0>下<1480,356,0>了<1836,355,0>一<2280,455,0>整<2735,483,0>夜\n" +
+           "[22120,3320]<0,437,0>你<980,435,0>走<1900,440,0>后"
+}
+
+main() {
+    print("=== 汽水源配方回归 ===")
+
+    // ① 搜索响应解析
+    Array[Array[string]] rows = qs.parsesearch(search_body())
+    checkn("只收 track（video 不进表）", rows.len(), 2)
+    if rows.len() > 0 {
+        Array[string] r0 = rows[0]
+        checkeq("行0 id", srow.rowid(r0), "7717622134579562539")
+        checkeq("行0 歌名", srow.rowname(r0), "晴天（杰伦）")
+        checkeq("行0 歌手（artist_links）", srow.rowartist(r0), "霖")
+        checkeq("行0 专辑（与歌名同值 ⇒ 留空）", srow.rowalbum(r0), "")
+        checkeq("行0 时长 ms→s", srow.rowduration(r0), "179")
+        checkeq("行0 音源标记", srow.rowsrc(r0), "qishui")
+        checkeq("行0 封面（urls[0]+uri）", srow.rowcover(r0),
+            "https://p3-luna.douyinpic.com/img/tos-cn-v-2774c002/okyafDLqVEG7RfAFbHAAeiIbVUEizXUBEA2WsC")
+    }
+    if rows.len() > 1 {
+        Array[string] r1 = rows[1]
+        checkeq("行1 专辑（不同值 ⇒ 保留）", srow.rowalbum(r1), "哇欣作品集")
+        checkeq("行1 时长 ms→s", srow.rowduration(r1), "76")
+    }
+    checkn("脏输入 → 0 行", qs.parsesearch("not json").len(), 0)
+    checkn("空壳响应 → 0 行", qs.parsesearch("{\"data\":{}}").len(), 0)
+
+    // ② 中转取链响应解析
+    checkeq("parseurl 直链",
+        qs.parseurl(relay_body()),
+        "https://v5-luna.douyinvod.com/b3dd852ec0e64ce163fb2ee50c240393/6b3a2251/video/tos/cd12.mp3")
+    checkeq("parseext mp3", qs.parseext(relay_body()), "mp3")
+    checkeq("parseext m4a", qs.parseext("{\"code\":0,\"data\":{\"vtype\":\"m4a\",\"url\":\"https://x/oid\"}}"), "m4a")
+    checkeq("parseurl code!=0 ⇒ 拒", qs.parseurl("{\"code\":403,\"data\":{\"url\":\"https://x\"}}"), "")
+    checkeq("parseurl 脏输入 ⇒ 拒", qs.parseurl("timeout"), "")
+    checkeq("parseext 脏输入 ⇒ 空", qs.parseext("timeout"), "")
+
+    // ③ 卡拉OK → LRC
+    checkeq("lrctime 16984ms", qsl.lrctime(16984), "[00:16.984]")
+    checkeq("lrctime 0ms", qsl.lrctime(0), "[00:00.000]")
+    checkeq("lrctime 负数夹到 0", qsl.lrctime(-5), "[00:00.000]")
+    checkeq("lrctime 61s+", qsl.lrctime(61984), "[01:01.984]")
+    string lrc = qsl.convert_karaoke(karaoke_content())
+    Array[string] ll = strings.split(lrc.trim(), "\n")
+    checkn("卡拉OK 行数", ll.len(), 2)
+    if ll.len() > 0 {
+        checkeq("卡拉OK 行0", ll[0], "[00:16.984]雨下了一整夜")
+    }
+    if ll.len() > 1 {
+        checkeq("卡拉OK 行1", ll[1], "[00:22.120]你走后")
+    }
+    checkeq("卡拉OK 空输入 ⇒ 空", qsl.convert_karaoke(""), "")
+    checkeq("卡拉OK 脏输入 ⇒ 空", qsl.convert_karaoke("<><]["), "")
+    // parse_content 纯函数
+    string body = "{\"data\":{\"media_list\":[{\"track_entity\":{\"display_info\":{\"lyric_info\":{\"lyric_entity\":{\"content\":\"[1000,200]<0,100,0>啊\"}}}}}]}}"
+    checkeq("parse_content 取 content", qsl.parse_content(body), "[1000,200]<0,100,0>啊")
+    checkeq("parse_content 脏输入 ⇒ 空", qsl.parse_content("bad"), "")
+
+    print("========================================")
+    print($"通过 {passed}，失败 {failed}")
+    if failed > 0 { _exit(1) }
+}

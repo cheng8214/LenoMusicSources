@@ -1,0 +1,129 @@
+// test_migu.leno — 咪咕源的**离线回归**（纯逻辑、不需要网络 ✓）
+//
+// 钉住的契约：
+//   ① 复合 id `<contentId>#<copyrightId>` 的拼/拆（取链全靠它，拼错=整源废 ✗）
+//   ② 搜索响应解析（songResultData.result[...] → 11 列行协议，封面取 imgSizeType "03"）
+//   ③ 取链响应解析（data.url 必须真的 http 开头）
+// 样本：2027-01-02 实测的真实响应**原样**贴回来（搜索 2 条 / 取链 1 条 ✓）
+// 跑：build\leno.exe test\test_migu.leno
+import strings
+import "../migu_core.leno" as migu
+import "../songrow.leno" as srow
+
+int passed = 0
+int failed = 0
+
+func check(string name, bool ok) {
+    if ok {
+        passed = passed + 1
+        print("  PASS  " + name)
+    } else {
+        failed = failed + 1
+        print("  FAIL  " + name)
+    }
+}
+
+func checkeq(string name, string got, string want) {
+    bool ok = got == want
+    check(name, ok)
+    if not ok {
+        print("       got  = " + got)
+        print("       want = " + want)
+    }
+}
+
+func checkn(string name, int got, int want) {
+    bool ok = got == want
+    check(name, ok)
+    if not ok {
+        print("       got  = " + _str(got))
+        print("       want = " + _str(want))
+    }
+}
+
+// 复合 id 两段都是纯数字 ⇒ 不能含 Windows 非法字符（落盘安全 ✓）
+func has_illegal(string s): bool {
+    Array[string] bad = ["\\", "/", ":", "*", "?", "\"", "<", ">", "|", " "]
+    for bad to c {
+        if strings.find(s, c) >= 0 { return true }
+    }
+    return false
+}
+
+// 真实取链响应（PQ 档；咪咕免费 CDN mp3，带时效签名 ⇒ 里有 / 与 % 编码 ✓）
+func url_body(): string {
+    string b = "{\"code\":\"000000\",\"info\":\"操作成功\",\"data\":{\"songItem\":{\"contentId\":\"600902000006889366\",\"copyrightId\":\"60054701923\",\"songName\":\"晴天\"},"
+    b = b + "\"url\":\"https://freetyst.nf.migu.cn/public/product9th/product47/2025/09/0915/2009%E5%B9%B406%E6%9C%8826%E6%97%A5%E5%8D%9A%E5%B0%94%E6%96%AF/%E6%A0%87%E6%B8%85%E9%AB%98%E6%B8%85/MP3_128_16_Stero/60054701923151339.mp3?channelid=02&Tim=1798968072357&Key=b9493b603e99c0c8\"}}"
+    return b
+}
+
+// 真实搜索响应（第 1 条原样；第 2 条按真实结构修剪）
+func search_body(): string {
+    string b = "{\"code\":\"000000\",\"info\":\"成功\",\"songResultData\":{\"totalCount\":\"3\",\"result\":["
+    b = b + "{\"id\":\"3790007\",\"resourceType\":\"2\",\"contentId\":\"600902000006889366\",\"copyrightId\":\"60054701923\",\"name\":\"晴天\","
+    b = b + "\"singers\":[{\"id\":\"112\",\"name\":\"周杰伦\"}],\"albums\":[{\"id\":\"8592\",\"name\":\"叶惠美\",\"type\":\"1\"}],"
+    b = b + "\"imgItems\":[{\"imgSizeType\":\"03\",\"img\":\"https://d.musicapp.migu.cn/data/oss/resource/00/4t/9y/big.webp\"},"
+    b = b + "{\"imgSizeType\":\"02\",\"img\":\"https://d.musicapp.migu.cn/data/oss/resource/00/4t/9y/mid.webp\"},"
+    b = b + "{\"imgSizeType\":\"01\",\"img\":\"https://d.musicapp.migu.cn/data/oss/resource/00/4t/9y/small.webp\"}]},"
+    b = b + "{\"id\":\"3790008\",\"resourceType\":\"2\",\"contentId\":\"600902000006889999\",\"copyrightId\":\"60054701999\",\"name\":\"稻香\","
+    b = b + "\"singers\":[{\"id\":\"112\",\"name\":\"周杰伦\"},{\"id\":\"999\",\"name\":\"合唱团\"}],\"albums\":[{\"id\":\"8599\",\"name\":\"魔杰座\",\"type\":\"1\"}],"
+    b = b + "\"imgItems\":[{\"imgSizeType\":\"01\",\"img\":\"https://d.musicapp.migu.cn/data/oss/resource/00/4t/9y/only.webp\"}]}"
+    b = b + "]}}"
+    return b
+}
+
+main() {
+    print("=== 咪咕源配方回归 ===")
+
+    // ① 复合 id 的**拼/拆**
+    checkeq("makeid 整串", migu.makeid("600902000006889366", "60054701923"),
+        "600902000006889366#60054701923")
+    string cid = migu.makeid("600902000006889366", "60054701923")
+    check("复合 id 不含 Windows 非法字符 / 空格", not has_illegal(cid))
+
+    Array[string] p = migu.parseid("600902000006889366#60054701923")
+    checkn("parseid 段数", p.len(), 2)
+    checkeq("parseid contentId", p[0], "600902000006889366")
+    checkeq("parseid copyrightId", p[1], "60054701923")
+    // 脏输入 ⇒ 安全失败（不抛 ✗ 别让下载线程进 error 态）
+    Array[string] p2 = migu.parseid("600902000006889366")
+    checkn("无分隔符也给两段", p2.len(), 2)
+    checkeq("无分隔符 -> copyrightId 空", p2[1], "")
+
+    // ② 搜索响应解析
+    Array[Array[string]] rows = migu.parsesearch(search_body())
+    checkn("搜索行数", rows.len(), 2)
+    if rows.len() > 0 {
+        Array[string] r0 = rows[0]
+        checkeq("行0 id", srow.rowid(r0), "600902000006889366#60054701923")
+        checkeq("行0 歌名", srow.rowname(r0), "晴天")
+        checkeq("行0 歌手", srow.rowartist(r0), "周杰伦")
+        checkeq("行0 专辑", srow.rowalbum(r0), "叶惠美")
+        checkeq("行0 音源标记", srow.rowsrc(r0), "migu")
+        checkeq("行0 封面（03 最大档）", srow.rowcover(r0),
+            "https://d.musicapp.migu.cn/data/oss/resource/00/4t/9y/big.webp")
+        checkeq("行0 直链留空（probe 补）", srow.rowurl(r0), "")
+    }
+    if rows.len() > 1 {
+        Array[string] r1 = rows[1]
+        checkeq("行1 歌手拼接", srow.rowartist(r1), "周杰伦/合唱团")
+        checkeq("行1 封面（无 03 ⇒ 取第一个）", srow.rowcover(r1),
+            "https://d.musicapp.migu.cn/data/oss/resource/00/4t/9y/only.webp")
+    }
+    // 脏输入 ⇒ 0 行不抛
+    checkn("脏输入 → 0 行", migu.parsesearch("not json").len(), 0)
+    checkn("空壳响应 → 0 行", migu.parsesearch("{\"code\":\"000000\"}").len(), 0)
+
+    // ③ 取链响应解析
+    checkeq("parseurl 直链",
+        migu.parseurl(url_body()),
+        "https://freetyst.nf.migu.cn/public/product9th/product47/2025/09/0915/2009%E5%B9%B406%E6%9C%8826%E6%97%A5%E5%8D%9A%E5%B0%94%E6%96%AF/%E6%A0%87%E6%B8%85%E9%AB%98%E6%B8%85/MP3_128_16_Stero/60054701923151339.mp3?channelid=02&Tim=1798968072357&Key=b9493b603e99c0c8")
+    checkeq("parseurl 非 http ⇒ 拒", migu.parseurl("{\"data\":{\"url\":\"\"}}"), "")
+    checkeq("parseurl 缺 data ⇒ 拒", migu.parseurl("{\"code\":\"000000\"}"), "")
+    checkeq("parseurl 脏输入 ⇒ 拒", migu.parseurl("gateway timeout"), "")
+    checkeq("extfromurl mp3", migu.extfromurl("https://x/1.mp3?a=1"), "mp3")
+
+    print("========================================")
+    print($"通过 {passed}，失败 {failed}")
+    if failed > 0 { _exit(1) }
+}

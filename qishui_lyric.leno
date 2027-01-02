@@ -1,0 +1,152 @@
+// qishui_lyric.leno — 汽水歌词（mget ⇒ 卡拉OK格式 → LRC 转换）
+//
+// 接口：POST https://open.douyin.com/api/luna/v1/platform/media/mget/?<同搜索的固定参数>
+//   headers 同搜索（Content-Type json + access-token + car UA）
+//   body: {"media_list":[{"id":"<trackId>","type":"track"}],"card_context":{}}
+//   ⇒ { data: { media_list: [ { track_entity: { display_info: { lyric_info: {
+//          lyric_entity: { content: "<卡拉OK格式>" } } } } } ] } }
+//
+// ★ content 是**卡拉OK逐字格式**（实测样例）：
+//     [16984,3719]<0,431,0>雨<1000,431,0>下<1480,356,0>了<1836,355,0>一<2280,455,0>整<2735,483,0>夜
+//   `[行始ms,行时长]` 起一段，段内每 `<偏移ms,字时长,0>文字` 是一个逐字 token
+//   ⇒ 转换规则：一行一个 LRC 标签，时间 = 行始ms，文本 = 段内 token 文字依序拼接：
+//     [00:16.984]雨下了一整夜
+//   纯文本行（无 <>）也认（以防服务端回退到普通 LRC ✓）
+import strings
+import jsons
+import files
+import "WebNet" as net
+
+use net.(Response, HttpClient)
+
+const CAR_UA = "com.luna.music.car/1.1.28"
+const CAR_TOKEN = "clt.luna.is.number.one"
+const MGET_BASE = "https://open.douyin.com/api/luna/v1/platform/media/mget/?"
+const DEVICE = "aid=765213&app_id=765213&app_name=luna_music_car&version_code=101027&version_name=1.1.27&channel=BYD&sdk_aid=753999&caller_name=luna_open_sdk&device_id=D6FFLGFXOSYIPTWPCPQ572RYSWCGYTOHC6MSH7ZZK442ORVODB2Q01&device_platform=android&device_type=M2103K19C&os_version=13&iid=1738743626087440"
+const BOM = "\uFEFF"
+
+// ==================== 卡拉OK → LRC（**纯函数** ⇒ 离线金标直接压它 ✓） ====================
+
+// ms → "[mm:ss.xxx]"（补零走 strings.pad_start，与本项目 pad2 同口径 ✓）
+export func lrctime(int ms): string {
+    if ms < 0 { ms = 0 }
+    int s = ms / 1000
+    int mm = s / 60
+    int ss = s - mm * 60
+    int xxx = ms - s * 1000
+    return "[" + strings.pad_start(_str(mm), 2, "0") + ":" + strings.pad_start(_str(ss), 2, "0")
+         + "." + strings.pad_start(_str(xxx), 3, "0") + "]"
+}
+
+// 卡拉OK content → 多行 LRC（失败 ⇒ ""）
+export func convert_karaoke(string content): string {
+    if content == "" { return "" }
+    Array[string] lines = []
+    int pos = 0
+    int total = content.len()
+    while pos < total {
+        int br = strings.find(content, "[", pos)
+        if br < 0 { break }
+        int brk = strings.find(content, "]", br + 1)
+        if brk < 0 { break }
+        // 行始 ms：头部 "[16984,3719]" 取逗号前那段
+        string head = content.slice(br + 1, brk - 1)
+        int comma = strings.find(head, ",")
+        if comma >= 0 { head = head.slice(0, comma - 1) }
+        int startms = _int(head)
+        // 段内逐字 token：<偏移,时长,0>文字 … 直到下一个 '['
+        string text = ""
+        int cur = brk + 1
+        bool bad = false
+        while cur < total {
+            string ch = content.slice(cur, cur)
+            if ch == "[" { break }
+            if ch == "<" {
+                int gt = strings.find(content, ">", cur + 1)
+                if gt < 0 { bad = true; break }
+                cur = gt   // 循环尾会再 +1 ⇒ 落到 ">" 后的第一个文字（⚠ 此处 +1 会把文字跳掉 ✗）
+            } else {
+                // 普通字符（可能一次拿到的 slice 含中文多字节，逐字符拼 ✓）
+                if ch == "\n" { break }
+                text = text + ch
+            }
+            cur = cur + 1
+        }
+        text = text.trim()
+        if text != "" {
+            lines.add(lrctime(startms) + text)
+        }
+        pos = cur
+        if bad { break }
+    }
+    if lines.len() == 0 { return "" }
+    string out = ""
+    for lines to l {
+        if out != "" { out = out + "\n" }
+        out = out + l
+    }
+    return out + "\n"
+}
+
+// 从 mget 响应体取卡拉OK content（**纯函数** ✓）
+export func parse_content(string body): string {
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return "" }
+    var data = root["data"] as Dict[string, any]
+    if data == null { return "" }
+    var ml = data["media_list"]
+    if ml is Array {
+        if ml.len() == 0 { return "" }
+        var m0 = ml[0] as Dict[string, any]
+        if m0 == null { return "" }
+        var te = m0["track_entity"] as Dict[string, any]
+        if te == null { return "" }
+        var di = te["display_info"] as Dict[string, any]
+        if di == null { return "" }
+        var li = di["lyric_info"] as Dict[string, any]
+        if li == null { return "" }
+        var le = li["lyric_entity"] as Dict[string, any]
+        if le == null { return "" }
+        return jsons.get_str(le, "content", "")
+    }
+    return ""
+}
+
+// 取歌词文本（已补 BOM；失败/无歌词 ⇒ ""）
+export func fetchlyric(string trackid): string {
+    if trackid == "" { return "" }
+    HttpClient client = net.createClient()
+    defer client.close()
+    if not client.isOk() { return "" }
+    client.setUserAgent(CAR_UA)
+    client.addHeaders(["Content-Type: application/json", "access-token: " + CAR_TOKEN])
+    client.setTimeout(20000)
+    client.setSSLVerify(false, false)
+    string out = ""
+    try {
+        string body = "{\"media_list\":[{\"id\":\"" + trackid + "\",\"type\":\"track\"}],\"card_context\":{}}"
+        Response resp = client.post(MGET_BASE + DEVICE, body)
+        if resp.ok() {
+            string lrc = convert_karaoke(parse_content(resp.body))
+            if lrc.len() > 16 {
+                if lrc.starts_with(BOM) { out = lrc }
+                else { out = BOM + lrc }
+            }
+        }
+    } catch e {
+        out = ""
+    }
+    return out
+}
+
+// 取歌词并写到 targetpath（返回写入字节数；0 = 没有歌词/取失败/写不进去）
+export func savelyric(string trackid, string targetpath): int {
+    string text = fetchlyric(trackid)
+    if text == "" { return 0 }
+    try {
+        files.write(targetpath, text)
+    } catch e {
+        return 0
+    }
+    return text.byte_len()
+}

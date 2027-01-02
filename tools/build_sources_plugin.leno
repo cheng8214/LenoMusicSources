@@ -79,7 +79,7 @@ main() {
         keyVer: 1,
         file: "sources.bin",
         versions: versions,
-        sources: ["kuwo", "netease", "kugou", "qq", "yinyueku"],
+        sources: ["kuwo", "netease", "kugou", "qq", "yinyueku", "migu", "qishui"],
         note: "音源模块包（.lenm，进程内加载；作用就是可更新音源，不用音源失效就下载整个lenomusic包）"
     })
     files.write(dirs.join(odir, "sources.bin"), blob)

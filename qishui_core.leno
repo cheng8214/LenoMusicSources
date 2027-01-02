@@ -1,0 +1,232 @@
+// qishui_core.leno — 汽水音乐（抖音）核心（搜索 / 取直链 / 探测）
+//
+// 搜索走**抖音车载开放 API**（luna_music_car），免登录免签名（2027-01-02 实测 ✓）：
+//   搜索  POST https://open.douyin.com/api/luna/v1/platform/search/?<固定参数>
+//           headers: Content-Type: application/json
+//                    access-token: clt.luna.is.number.one   ← 车载 SDK 的**公共字面量**（实测非真令牌）
+//                    user-agent: com.luna.music.car/1.1.28
+//           body: {"q":"<kw>","search_type":"track","cursor":"0","search_method":"input","search_scene":"main"}
+//         ⇒ { data: { result_groups: [ { data: [ { entity: { id, item_type, track: {
+//               base_info: { id, name, duration_ms }, related_info: { artist_links:[{name}],
+//               album_link:{name} }, display_info: { cover_url: { uri, urls:["https://p3-luna…/img/"] } } } } } ] } ] } }
+//   取链  走第三方明文中转（**与音乐库 yinyueku.cn 聚合站同一信任级别**）：
+//         GET http://molan.guoyue2010.cn/qishui2.php?id=<trackId>&quality=<Q 码>
+//           headers: key: molan + 通用 UA
+//         ⇒ { code:0, data: { url: "https://…douyinstatic.com/…", vtype: "m4a"/"mp3", qualities:[…] } }
+//
+// ★ 实测要点：
+//   ① 中转的音质表（此曲实测）：Q01=original mp3 256k 明文 / Q06=highest m4a 257k 明文 /
+//      Q08=128k m4a 明文；其余档（Q04/Q05/Q07/Q09…）是 **CENC 加密**（playable=false）白搭 ✓
+//      ⇒ 取链策略 **Q01 → Q08 兜底**（有 mp3 256k 就给 mp3，没有退 128k m4a）
+//   ② 直链是抖音 CDN（douyinvod / douyinstatic / novelfm），**下载要带 Referer: https://www.douyin.com/**
+//      （实测不带 Referer HEAD 403 ✓）⇒ headers() 里带上（headersFor 下载分片整表替换 ✓）
+//   ③ 抖音直链**没有文件后缀**（tos-cn-ve-2774/裸 oid）⇒ 扩展名从中转响应的 `vtype` 读，
+//      proberow 单独走 relaybody（取链 + 拿 vtype 一次搞定 ✓）
+//   ④ 搜索响应的歌词是**卡拉OK格式**（[行始,时长]<偏移,时长,0>字…）⇒ 见 qishui_lyric 转换
+//   ⑤ 中转站是 **http**（不是 https）⇒ API 常量别改成 https ✗（与 yinyueku 同款坑）
+//   ⑥ 搜索响应 `artist_links` 可能为空 ⇒ 兜底 song_maker_team.composers[0].name，再空就留空
+import strings
+import jsons
+import "WebNet" as net
+import "./songrow.leno" as srow
+import "./thirdparty.leno" as thirdparty
+
+use net.(HttpClient)
+use net.(Response)
+
+const CAR_UA = "com.luna.music.car/1.1.28"
+const CAR_TOKEN = "clt.luna.is.number.one"
+// 车载 SDK 的固定设备参数（实测照抄即可；服务端不校验设备真实性 ✓）
+const SEARCH_BASE = "https://open.douyin.com/api/luna/v1/platform/search/?"
+const MGET_BASE = "https://open.douyin.com/api/luna/v1/platform/media/mget/?"
+const DEVICE = "aid=765213&app_id=765213&app_name=luna_music_car&version_code=101027&version_name=1.1.27&channel=BYD&sdk_aid=753999&caller_name=luna_open_sdk&device_id=D6FFLGFXOSYIPTWPCPQ572RYSWCGYTOHC6MSH7ZZK442ORVODB2Q01&device_platform=android&device_type=M2103K19C&os_version=13&iid=1738743626087440"
+// ⚠ **http**（见头部 ⑤）
+const RELAY = "http://molan.guoyue2010.cn/qishui2.php"
+const DL_REFER = "https://www.douyin.com/"
+
+export func useragent(): string { return CAR_UA }
+
+// 搜索头（Content-Type + token）与下载头（Referer 抖音，头部 ②）都在这张表里：
+// dl_engine 换源时整表替换；下载分片重置头表时 Referer 是关键 ✓
+// key: molan 是取链中转站的鉴权头（搜索接口不认它 ⇒ 带着也无害 ✓）
+export func headers(): Array[string] {
+    Array[string] out = []
+    out.add("Content-Type: application/json")
+    out.add("access-token: " + CAR_TOKEN)
+    out.add("Referer: " + DL_REFER)
+    out.add("key: molan")
+    return out
+}
+
+// ==================== ① 搜索 ====================
+export func searchrows(HttpClient client, string keyword, int limit): Array[Array[string]] {
+    string body = "{\"q\":" + jsons.encode(keyword) + ",\"search_type\":\"track\",\"cursor\":\"0\",\"search_method\":\"input\",\"search_scene\":\"main\"}"
+    Response resp = client.post(SEARCH_BASE + DEVICE, body)
+    if not resp.ok() { return [] }
+    return parsesearch(resp.body)
+}
+
+// 搜索响应 → 歌曲行（**纯函数** ⇒ 离线金标直接压它 ✓）
+export func parsesearch(string body): Array[Array[string]] {
+    Array[Array[string]] rows = []
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return rows }
+    var data = root["data"] as Dict[string, any]
+    if data == null { return rows }
+    var groups = data["result_groups"]
+    if not (groups is Array) { return rows }
+
+    for groups to g {
+        var gd = g as Dict[string, any]
+        if gd == null { continue }
+        var items = gd["data"]
+        if not (items is Array) { continue }
+        for items to it {
+            var ed = it as Dict[string, any]
+            if ed == null { continue }
+            var e = ed["entity"] as Dict[string, any]
+            if e == null { continue }
+            if jsons.get_str(e, "item_type", "") != "track" { continue }
+            string sid = jsons.get_str(e, "id", "")
+            if sid == "" { continue }
+
+            var track = e["track"] as Dict[string, any]
+            if track == null { continue }
+            var bi = track["base_info"] as Dict[string, any]
+            if bi == null { continue }
+            string name = jsons.get_str(bi, "name", "")
+            if name == "" { continue }
+            int durms = jsons.get_int(bi, "duration_ms", 0)
+
+            // 歌手：related_info.artist_links[0].name → 兜底 song_maker_team.composers[0].name（头部 ⑥）
+            string artist = ""
+            var ri = track["related_info"] as Dict[string, any]
+            if ri != null {
+                var links = ri["artist_links"]
+                if links is Array and links.len() > 0 {
+                    var l0 = links[0] as Dict[string, any]
+                    if l0 != null { artist = jsons.get_str(l0, "name", "") }
+                }
+                if artist == "" {
+                    var alb = ri["album_link"] as Dict[string, any]
+                    if alb != null { artist = jsons.get_str(alb, "artist_name", "") }
+                }
+            }
+            if artist == "" {
+                var team = bi["song_maker_team"] as Dict[string, any]
+                if team != null {
+                    var comps = team["composers"]
+                    if comps is Array and comps.len() > 0 {
+                        var c0 = comps[0] as Dict[string, any]
+                        if c0 != null { artist = jsons.get_str(c0, "name", "") }
+                    }
+                }
+            }
+            // 专辑：related_info.album_link.name（实测常与歌名同值 ⇒ 同值就留空，不当专辑 ✓）
+            string album = ""
+            if ri != null {
+                var alb2 = ri["album_link"] as Dict[string, any]
+                if alb2 != null {
+                    string an = jsons.get_str(alb2, "name", "")
+                    if an != "" and an != name { album = an }
+                }
+            }
+            // 封面：display_info.cover_url = { uri: "tos-cn-v-…/…", urls: ["https://p3-luna…/img/"] }
+            string cover = ""
+            var di = track["display_info"] as Dict[string, any]
+            if di != null {
+                var cu = di["cover_url"] as Dict[string, any]
+                if cu != null {
+                    string uri = jsons.get_str(cu, "uri", "")
+                    var urls = cu["urls"]
+                    if uri != "" and urls is Array and urls.len() > 0 {
+                        string pre = _str(urls[0])
+                        if pre != "" { cover = pre + uri }
+                    }
+                }
+            }
+
+            Array[string] row = []
+            row.add(sid)
+            row.add(name)
+            row.add(artist)
+            row.add(album)
+            row.add(_str(durms / 1000))   // ms → 秒（与其它源的行口径一致 ✓）
+            row.add("")                   // 格式：proberow 从中转 vtype 回填（头部 ③）✓
+            row.add("")
+            row.add("0")
+            row.add("qishui")
+            row.add("")
+            row.add(cover)
+            rows.add(row)
+        }
+    }
+    return rows
+}
+
+// 对**一行**补 直链 / 格式 / 体积（原地改；拿不到就保持原样）
+//   扩展名走中转的 vtype（抖音直链没有后缀，extfromurl 无从判 ⚠ 头部 ③）
+export func proberow(HttpClient client, Array[string] row) {
+    if srow.rowext(row) != "" { return }
+    string vbody = relaybody(client, srow.rowid(row), "Q01")
+    if vbody == "" {
+        vbody = relaybody(client, srow.rowid(row), "Q08")
+    }
+    if vbody == "" { return }
+    string link = parseurl(vbody)
+    if link == "" { return }
+    row[srow.F_URL] = link
+    string ext = parseext(vbody)
+    if ext != "" { row[srow.F_EXT] = ext }
+    int n = thirdparty.remotelen(client, link)
+    if n > 0 {
+        row[srow.F_BYTES] = _str(n)
+        row[srow.F_SIZETEXT] = srow.fmtsize(n)
+    }
+}
+
+// ==================== ② 取直链 ====================
+// songid = 抖音 trackId（纯数字）。Q01（mp3 256k）拿不到就退 Q08（m4a 128k），见头部 ①
+export func getdirecturl(HttpClient client, string songid): string {
+    if songid == "" { return "" }
+    string vbody = relaybody(client, songid, "Q01")
+    string link = parseurl(vbody)
+    if link != "" { return link }
+    return parseurl(relaybody(client, songid, "Q08"))
+}
+
+// 请求中转站，返回**原始响应体**（失败/异常 ⇒ ""）
+func relaybody(HttpClient client, string songid, string qcode): string {
+    try {
+        Response resp = client.get(RELAY + "?id=" + songid + "&quality=" + qcode)
+        if not resp.ok() { return "" }
+        return resp.body
+    } catch e {
+        return ""
+    }
+}
+
+// 中转响应 → 直链（**纯函数** ✓）：{"code":0,"data":{"url":"https://…"}}
+export func parseurl(string body): string {
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return "" }
+    if jsons.get_int(root, "code", -1) != 0 { return "" }
+    var d = root["data"] as Dict[string, any]
+    if d == null { return "" }
+    string link = jsons.get_str(d, "url", "").trim()
+    if not link.starts_with("http") { return "" }
+    return link
+}
+
+// 中转响应 → 扩展名（**纯函数** ✓）：data.vtype = "mp3" / "m4a"
+export func parseext(string body): string {
+    var root = jsons.decode(body) as Dict[string, any]
+    if root == null { return "" }
+    var d = root["data"] as Dict[string, any]
+    if d == null { return "" }
+    string v = jsons.get_str(d, "vtype", "").to_lower()
+    if v == "mp3" { return "mp3" }
+    if v == "m4a" { return "m4a" }
+    if v == "flac" { return "flac" }
+    return ""
+}

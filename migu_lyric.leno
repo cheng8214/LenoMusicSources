@@ -1,0 +1,84 @@
+// migu_lyric.leno — 咪咕歌词（by-contentids ⇒ lyricUrl ⇒ 直接下 LRC）
+//
+// 接口：GET https://c.musicapp.migu.cn/MIGUM3.0/resource/song/by-contentids/v2.0?contentId=<>
+//   （带 Referer: https://music.migu.cn/）
+//   ⇒ { code:"000000", data: [ { lrcUrl: "https://d.musicapp.migu.cn/data/oss/…", … } ] }
+//   ⚠ 字段名是 **lrcUrl**（不是搜索响应里的 lyricUrl —— 两个接口字段名不一样，实测 2027-01-02 ✓）
+//   再 GET lrcUrl ⇒ **裸 LRC 文本**（不是 JSON、不是 base64，原样落盘即可 ✓）
+//
+// ★ 咪咕搜索响应里其实也直接带 lyricUrl（见 migu_core）——但引擎只回传 F_ID，
+//   所以歌词侧自己按 contentId 现查一遍（两次请求，与酷狗"两步"同代价 ✓）
+//   咪咕的 LRC 自带翻译行的话原样保留（jsons/文件层都不动它 ✓）
+import strings
+import jsons
+import files
+import "WebNet" as net
+
+use net.(Response, HttpClient)
+
+const UA = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+const SONG_API = "https://c.musicapp.migu.cn/MIGUM3.0/resource/song/by-contentids/v2.0?contentId="
+const REFERER = "https://music.migu.cn/"
+const BOM = "\uFEFF"
+
+// 复合 id（`contentId#copyrightId`）→ contentId（歌词只要第一段 ✓）
+func contentid(string songid): string {
+    int h = strings.find(songid, "#")
+    if h < 0 { return songid }
+    return songid.slice(0, h - 1)
+}
+
+// 取歌词文本（已补 BOM；失败/无歌词 ⇒ ""）
+export func fetchlyric(string songid): string {
+    string cid = contentid(songid)
+    if cid == "" { return "" }
+    HttpClient client = net.createClient()
+    defer client.close()
+    if not client.isOk() { return "" }
+    client.setUserAgent(UA)
+    client.addHeaders(["Referer: " + REFERER])
+    client.setTimeout(20000)
+    client.setSSLVerify(false, false)
+    string out = ""
+    try {
+        // ① 查 lyricUrl
+        Response r1 = client.get(SONG_API + cid)
+        if r1.ok() {
+            var root = jsons.decode(r1.body) as Dict[string, any]
+            if root != null {
+                var d = root["data"]
+                string lurl = ""
+                if d is Array and d.len() > 0 {
+                    var d0 = d[0] as Dict[string, any]
+                    if d0 != null { lurl = jsons.get_str(d0, "lrcUrl", "") }
+                }
+                // ② 下歌词（裸 LRC 文本）
+                if lurl.starts_with("http") {
+                    Response r2 = client.get(lurl)
+                    if r2.ok() {
+                        string lrc = r2.body.replace("\r\n", "\n")
+                        if lrc.len() > 16 {
+                            if lrc.starts_with(BOM) { out = lrc }
+                            else { out = BOM + lrc }
+                        }
+                    }
+                }
+            }
+        }
+    } catch e {
+        out = ""
+    }
+    return out
+}
+
+// 取歌词并写到 targetpath（返回写入字节数；0 = 没有歌词/取失败/写不进去）
+export func savelyric(string songid, string targetpath): int {
+    string text = fetchlyric(songid)
+    if text == "" { return 0 }
+    try {
+        files.write(targetpath, text)
+    } catch e {
+        return 0
+    }
+    return text.byte_len()
+}
